@@ -194,6 +194,8 @@ function gate(message = "", showDemo = !!message, startInSignup = false) {
     submit.disabled = true;
     submit.textContent = signup ? "Creating…" : "Signing in…";
     const reset = () => { submit.disabled = false; submit.textContent = signup ? "Create account" : "Sign in"; };
+    // A free server sleeps after 15 minutes without visitors and takes about a minute to wake: say so.
+    const slow = setTimeout(() => { submit.textContent = "Waking the server… up to a minute"; }, 5000);
     try {
       const email = $<HTMLInputElement>("ii-email").value, password = $<HTMLInputElement>("ii-password").value;
       const body = signup ? { name: $<HTMLInputElement>("ii-name").value, email, password, accept_terms: true } : { email, password };
@@ -222,6 +224,8 @@ function gate(message = "", showDemo = !!message, startInSignup = false) {
       window.dispatchEvent(new CustomEvent(AUTH_CHANGED_EVENT));
     } catch {
       setError(UNAVAILABLE); showDemoButton(); reset();
+    } finally {
+      clearTimeout(slow);
     }
   };
 }
@@ -252,8 +256,17 @@ window.addEventListener("storage", (event: StorageEvent) => {
   }
 });
 
+/** When this page is served separately from the API (GitHub Pages in front of a free server that
+ *  sleeps), start waking the server right away so it is up by the time the visitor signs in. One
+ *  plain GET of the public health endpoint per page load; no personal data is sent. */
+function wakeServer() {
+  if (!API_BASE) return;
+  fetch(`${API_BASE}/api/health`, { cache: "no-store", signal: AbortSignal.timeout(90000) }).catch(() => undefined);
+}
+
 async function boot() {
   if (STATIC_HOST) return;
+  wakeServer();
   let token: string | null = null;
   try { token = localStorage.getItem(tokenKey); } catch { /* storage unavailable */ }
   if (!token) { landing(); return; }

@@ -58,6 +58,24 @@ The working vertical slice includes:
 
 The backend defaults to `MARKET_DATA_MODE=live`. It attempts to retrieve supported US/European quotes through the market-data adapter and falls back to the internal deterministic dataset if the provider is unavailable. Set `MARKET_DATA_MODE=demo` to force demo mode during development.
 
+### Opening instantly: GitHub Pages in front of the API
+
+Render's free web service sleeps after 15 minutes without traffic and shows Render's own
+"waking up" screen for about a minute (render.com/docs/free). That screen belongs to Render and
+cannot be changed, but the web page does not have to be served by that service. Publish the page on
+GitHub Pages (always on, free) and let it talk to the API:
+
+1. GitHub: repository **Settings > Secrets and variables > Actions > Variables > New repository variable**,
+   name `API_BASE_URL`, value your API address, e.g. `https://<your-service>.onrender.com` (no trailing slash).
+2. **Actions > Deploy frontend to GitHub Pages > Run workflow** (or push to `main`).
+3. Open `https://<your-github-user>.github.io/investment-intelligence/`. The page and sign-in form appear
+   immediately; the app starts waking the server as soon as the page loads, the sign-in button says
+   "Waking the server…" if the server is still asleep, and signed-in users see their labelled saved copy meanwhile.
+
+Without the variable the Pages site stays a static demo with bundled illustrative data. The API must allow
+the page's origin: the default `CORS_ORIGINS=*` does; to restrict it set `CORS_ORIGINS=https://<your-github-user>.github.io`.
+The Render address keeps working as before. A paid Render instance removes the sleep altogether.
+
 ### Email alerts (optional)
 
 Alerts always appear in the app. With an SMTP service configured, users can also opt in to **one
