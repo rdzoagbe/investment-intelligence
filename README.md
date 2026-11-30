@@ -58,6 +58,20 @@ The working vertical slice includes:
 
 The backend defaults to `MARKET_DATA_MODE=live`. It attempts to retrieve supported US/European quotes through the market-data adapter and falls back to the internal deterministic dataset if the provider is unavailable. Set `MARKET_DATA_MODE=demo` to force demo mode during development.
 
+### Email alerts (optional)
+
+Alerts always appear in the app. With an SMTP service configured, users can also opt in to **one
+plain-text digest per daily scan**. Opt-in needs a 6-digit code sent to the account's own address
+(15 minutes, 5 attempts), so nobody can sign up with someone else's address and have them emailed.
+Settings on the server: `SMTP_HOST`, `SMTP_PORT` (587 STARTTLS or 465 SSL; TLS is mandatory),
+`SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, optional `PUBLIC_APP_URL`, `EMAIL_MAX_PER_DAY` (default 100).
+Example, Resend (per resend.com/docs/send-with-smtp): host `smtp.resend.com`, port `465` or `587`,
+user `resend`, password = your Resend API key. Resend's free plan is 3,000 emails/month and 100/day
+(resend.com/pricing, checked 2026-11-30); its test sender `onboarding@resend.dev` can only deliver to the
+address of your own Resend account (resend.com/docs/knowledge-base/403-error-resend-dev-domain), so
+sign up there with the same address as your account here. Settings > Server status shows the email state
+(never the address or password).
+
 ### US market data from Tiingo (licensed API)
 
 With `TIINGO_API_KEY` set, the 18 US-listed stocks get quotes from Tiingo's 24x5 consolidated

@@ -23,8 +23,12 @@ def isolated_db(tmp_path, monkeypatch):
     monkeypatch.delenv("TIINGO_API_KEY", raising=False)
     monkeypatch.delenv("TIINGO_LICENSE", raising=False)
     monkeypatch.delenv("OWNER_USER_IDS", raising=False)
+    for name in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "PUBLIC_APP_URL", "EMAIL_MAX_PER_DAY"):
+        monkeypatch.delenv(name, raising=False)
     from app import fundamentals, history, market_data, ratelimit, tiingo
     tiingo.reset_for_tests()
+    from app import emailer
+    emailer.reset_for_tests()
     with fundamentals._SEC_CACHE_LOCK:
         fundamentals._SEC_CACHE.clear()
     ratelimit.reset()

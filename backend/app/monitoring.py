@@ -15,7 +15,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 
-from . import db, tiingo, userdata
+from . import db, emailer, tiingo, userdata
 from .data import ASSETS, get_asset
 from .engine import band_label, scanner, score_asset
 from .history import price_history
@@ -222,8 +222,20 @@ def run_daily_job() -> dict[str, object]:
         # Private mode: data is licensed for the owners only, so alerts (which quote prices) are
         # not generated for other accounts that existed before the site was made private.
         users = [u for u in users if str(u["user_id"]) in owners]
-    created = sum(evaluate_user(int(u["user_id"])) for u in users)
-    return {"snapshots_stored": stored, "users_checked": len(users), "alerts_created": created, "ran_at": int(time.time())}
+    created = emailed = email_failed = email_skipped = 0
+    started, streak = time.monotonic(), 0
+    for u in users:
+        uid = int(u["user_id"])
+        created += evaluate_user(uid)
+        # Email is best-effort and bounded: stop after 3 failures in a row or 2 minutes (a hung SMTP
+        # server must not stall the job); unsent alerts are retried by the next run.
+        if streak >= 3 or time.monotonic() - started > 120:
+            if db.fetch_one("SELECT 1 AS x FROM users WHERE id=? AND email_alerts=1", (uid,)): email_skipped += 1
+            continue
+        outcome = emailer.send_pending_digest(uid)
+        if outcome == "sent": emailed += 1; streak = 0
+        elif outcome == "failed": email_failed += 1; streak += 1
+    return {"snapshots_stored": stored, "users_checked": len(users), "alerts_created": created, "emails_sent": emailed, "emails_failed": email_failed, "emails_skipped": email_skipped, "ran_at": int(time.time())}
 
 
 # ---------- Track records ----------

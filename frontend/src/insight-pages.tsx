@@ -88,6 +88,39 @@ export function AssistantPage({ mode }: { mode: Mode }) {
 type Rule = { id: number; symbol: string; kind: string; threshold: number; last_triggered_at: number | null };
 type Event = { id: number; symbol: string; message: string; is_read: number; created_at: number };
 
+type EmailStatus = { available: boolean; enabled: boolean; address: string };
+
+/** Opt-in email alerts: a 6-digit code sent to the account address proves ownership before anything is sent. */
+function EmailAlerts() {
+  const [st, setSt] = useState<EmailStatus | null>(null);
+  const [step, setStep] = useState<"idle" | "code">("idle");
+  const [code, setCode] = useState(""); const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ ok?: string; err?: string }>({});
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api<EmailStatus>("/api/me/email-alerts", { signal: ctrl.signal }).then(setSt).catch(e => { if (!isAbort(e)) setMsg({ err: describeError(e) }); });
+    return () => ctrl.abort();
+  }, []);
+  const run = async (fn: () => Promise<void>) => { setBusy(true); setMsg({}); try { await fn(); } catch (e) { setMsg({ err: describeError(e) }); } finally { setBusy(false); } };
+  const ask = () => run(async () => { const r = await api<{ sent_to: string; valid_minutes: number }>("/api/me/email-alerts/request", { method: "POST" }); setStep("code"); setCode(""); setMsg({ ok: `A 6-digit code was sent to ${r.sent_to}. It is valid for ${r.valid_minutes} minutes.` }); });
+  const confirm = (e: FormEvent) => { e.preventDefault(); void run(async () => { setSt(await api<EmailStatus>("/api/me/email-alerts/confirm", { method: "POST", body: JSON.stringify({ code }) })); setStep("idle"); setMsg({ ok: "Email alerts are on." }); }); };
+  const test = () => run(async () => { await api("/api/me/email-alerts/test", { method: "POST" }); setMsg({ ok: "Test email sent. Check your inbox (and spam folder)." }); });
+  const off = () => run(async () => { setSt(await api<EmailStatus>("/api/me/email-alerts", { method: "DELETE" })); setStep("idle"); setMsg({ ok: "Email alerts are off." }); });
+  return <section className="card pad"><Header title="Email alerts" eyebrow="OPT-IN · ONE DIGEST AFTER THE DAILY SCAN" />
+    {!st && !msg.err && <p className="muted">Loading…</p>}
+    {st && !st.available && <p className="muted">Email is not set up on this server yet, so alerts stay in the app. (The operator sets the SMTP_* settings on the server.)</p>}
+    {st?.available && !st.enabled && step === "idle" && <div className="row"><button className="btn" disabled={busy} onClick={ask}>{busy ? "Sending…" : "Turn on email alerts"}</button><span className="tiny">Alerts go to <b>{st.address}</b>, the address of this account. We first send a code to confirm it is yours.</span></div>}
+    {st?.available && !st.enabled && step === "code" && <form className="filters" onSubmit={confirm}>
+      <label>6-digit code <input inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required value={code} onChange={e => setCode(e.target.value.replace(/\D/g, ""))} /></label>
+      <button className="btn primary" disabled={busy || code.length !== 6}>Confirm</button>
+      <button type="button" className="btn small" disabled={busy} onClick={ask}>Send a new code</button>
+    </form>}
+    {st?.available && st.enabled && <div className="row"><span className="badge st-live">ON</span><span className="small">to <b>{st.address}</b></span><button className="btn small" disabled={busy} onClick={test}>Send a test email</button><button className="btn small" disabled={busy} onClick={off}>Turn off</button></div>}
+    {msg.ok && <p className="ok-text">{msg.ok}</p>}{msg.err && <p className="error">{msg.err}</p>}
+    <p className="tiny">You get at most one email per daily scan, listing the alerts that fired. Emails are plain text, never contain buy/sell instructions, and you can turn them off here at any time.</p>
+  </section>;
+}
+
 export function AlertsPage({ mode, assets, onUnread }: { mode: Mode; assets: AssetOption[]; onUnread?: (n: number) => void }) {
   const blocked = gate(mode, "Alerts");
   const [data, setData] = useState<{ rules: Rule[]; events: Event[]; kinds: Record<string, string> } | null>(null);
@@ -115,6 +148,7 @@ export function AlertsPage({ mode, assets, onUnread }: { mode: Mode; assets: Ass
       {err && <p className="error">{err}</p>}
       <p className="tiny">Alerts are checked when you open the app and, if configured, by the daily scan. Price and move alerts only fire on live prices. Each rule fires at most once every 20 hours. Journal entries past their review date also appear here.</p>
     </section>
+    <EmailAlerts />
     <section className="card pad"><div className="row-between"><Header title="Notifications" />{data?.events.some(e => !e.is_read) && <button className="btn small" onClick={markRead}>Mark all read</button>}</div>
       {data?.events.length === 0 && <p className="muted">Nothing yet.</p>}
       <ul className="events">{data?.events.map(e => <li key={e.id} className={e.is_read ? "" : "unread"}><span className="tiny">{when(e.created_at)}</span> {e.message}</li>)}</ul>

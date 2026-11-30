@@ -45,7 +45,8 @@ export const LEGAL: Record<LegalKey, LegalDoc> = {
       ] },
       { heading: "AI assistant and third parties", paragraphs: [
         "When you ask the research assistant a question, the question and the evidence gathered for it are sent to the configured AI provider (Anthropic or OpenAI) to generate an answer. If your question concerns your portfolio or journal, that evidence includes your own holdings and journal entries. The page tells you when personal data was included. If no AI provider is configured, nothing is sent and only the evidence is shown.",
-        "Market data requests to Yahoo Finance, SEC EDGAR and RSS feeds are made by the server and do not include your personal data.",
+        "Market data requests to Yahoo Finance, Tiingo, SEC EDGAR and RSS feeds are made by the server and do not include your personal data.",
+        "Email alerts are optional. If you turn them on, we send a confirmation code and then alert digests to your account's email address through the operator's email service provider, which processes the message and your address only to deliver it. A digest repeats the text of your in-app alerts (for example an asset name and a price or score). We store only that you opted in, a keyed hash of a pending confirmation code (deleted after use or after 15 minutes) and which alerts were already emailed. You can turn emails off under Alerts, with the one-click link in every digest, or by deleting your account.",
       ] },
       { heading: "Your rights", paragraphs: [
         "Export: Settings > Export my data downloads everything stored for your account as a JSON file.",

@@ -149,10 +149,11 @@ def test_export_and_delete_user_data():
     monitoring.evaluate_user(11)
     data = userdata.export_user_data(11)
     json.dumps(data)
+    assert data.pop("settings") == {"email_alerts": False}
     assert {k: len(v) for k, v in data.items()} == {"holdings": 1, "journal": 1, "paper_orders": 1, "alert_rules": 1, "alert_events": 1, "assistant_history": 1}
     assert isinstance(data["journal"][0]["evidence"], dict)
     userdata.delete_user_data(11)
-    assert all(len(v) == 0 for v in userdata.export_user_data(11).values())
+    assert all(len(v) == 0 for k, v in userdata.export_user_data(11).items() if k != "settings")
     assert len(userdata.list_holdings(12)) == 1
 
 
