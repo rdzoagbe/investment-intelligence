@@ -88,7 +88,11 @@ plain-text digest per daily scan**. Opt-in needs a 6-digit code sent to the acco
 (15 minutes, 5 attempts), so nobody can sign up with someone else's address and have them emailed.
 Settings on the server: `SMTP_HOST`, `SMTP_PORT` (587 STARTTLS or 465 SSL; TLS is mandatory),
 `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, optional `PUBLIC_APP_URL`, `EMAIL_MAX_PER_DAY` (default 100).
-Example, Resend (per resend.com/docs/send-with-smtp): host `smtp.resend.com`, port `465` or `587`,
+**Render's free plan blocks outbound SMTP ports 25, 465 and 587** (render.com/docs/free), so there use Resend's
+port `2587` (STARTTLS; Resend lists 25, 465, 587, 2465, 2587). Optional `EMAIL_ALERTS_TO` sends alert emails
+to that address instead of each account's own, but only for owner accounts of a private site (`OWNER_USER_IDS`);
+use it when a provider's free test sender only delivers to its own login address.
+Example, Resend (per resend.com/docs/send-with-smtp): host `smtp.resend.com`, port `465` or `587` (`2587` on Render free),
 user `resend`, password = your Resend API key. Resend's free plan is 3,000 emails/month and 100/day
 (resend.com/pricing, checked 2026-11-30); its test sender `onboarding@resend.dev` can only deliver to the
 address of your own Resend account (resend.com/docs/knowledge-base/403-error-resend-dev-domain), so

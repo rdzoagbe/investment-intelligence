@@ -10,6 +10,11 @@ Safety rules built in:
     and never appear in logs, responses or the status page.
   * Messages are built with email.message.EmailMessage, which refuses header injection.
 
+Free Render web services cannot use SMTP ports 25, 465 or 587 (render.com/docs/free); Resend also
+accepts 2587 (STARTTLS), which is not blocked. EMAIL_ALERTS_TO (personal deployments only) sends alert
+emails to that address instead of each account's own, for example the login address of a provider's
+free test sender; it only applies to owner accounts of a private site (OWNER_USER_IDS).
+
 Environment: SMTP_HOST, SMTP_PORT (default 587; 465 means implicit SSL), SMTP_USER, SMTP_PASSWORD,
 SMTP_FROM (defaults to SMTP_USER), optional PUBLIC_APP_URL shown in the footer, PUBLIC_API_URL (or
 Render's RENDER_EXTERNAL_URL) for the one-click unsubscribe link, EMAIL_MAX_PER_DAY (digests, default 100)
@@ -31,7 +36,7 @@ import time
 from email.message import EmailMessage
 from email.utils import formataddr
 
-from . import auth, db, ratelimit
+from . import auth, db, ratelimit, tiingo
 
 log = logging.getLogger("investment_intelligence")
 
@@ -43,7 +48,12 @@ _ADDRESS = re.compile(r"^[^@\s<>\",;]+@[^@\s<>\",;]+\.[^@\s<>\",;]+$")
 
 
 class EmailError(Exception):
-    """Sending failed or email is not available. The message is safe to show to the user."""
+    """Sending failed or email is not available. str(error) is safe to show to anyone; `detail`
+    (settings names, hosts' behaviour) is for the site owner only."""
+
+    def __init__(self, message: str, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail or message
 
 
 def _bare(sender: str) -> str:
@@ -104,6 +114,27 @@ def reset_for_tests() -> None:
 
 def _clean(text: str, limit: int = 2000) -> str:
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)[:limit]
+
+
+def _hint(exc: BaseException) -> str:
+    """A plain-words reason for the user. Never includes the server's reply, addresses or credentials."""
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        return "The email service rejected the login. Check SMTP_USER and SMTP_PASSWORD."
+    if isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused)):
+        return ("The email service refused the sender or recipient address. With a provider's free test sender only your own "
+                "account address is allowed: set EMAIL_ALERTS_TO to it, or send from a verified domain.")
+    if isinstance(exc, (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError, OSError, ssl.SSLError)):
+        return ("Could not reach the email server. Check SMTP_HOST and SMTP_PORT. Free Render services block ports 25, 465 and 587 "
+                "(Resend also accepts 2587).")
+    return "The email could not be sent. Check the server's email settings."
+
+
+def recipient(user_id: int, account_email: str) -> str:
+    """Where this account's alert emails go: its own address, or EMAIL_ALERTS_TO for owners of a private site."""
+    override = os.getenv("EMAIL_ALERTS_TO", "").strip()
+    if override and _ADDRESS.match(override) and str(user_id) in tiingo.owner_ids():
+        return override
+    return account_email
 
 
 def _api_base() -> str:
@@ -172,6 +203,7 @@ def send(to: str, subject: str, body: str, kind: str = "confirm", unsubscribe: s
                 client.login(str(cfg["user"]), str(cfg["password"]))
             client.send_message(message)
     except (smtplib.SMTPException, OSError, ssl.SSLError) as exc:
+        detail = _hint(exc)
         with _LOCK:
             try:
                 sent.remove(now)  # give back THIS call's reservation, not another thread's
@@ -179,7 +211,7 @@ def send(to: str, subject: str, body: str, kind: str = "confirm", unsubscribe: s
                 pass
             _HEALTH.update(last_error=type(exc).__name__, last_error_at=time.time())
         log.warning("email send failed: %s", type(exc).__name__)
-        raise EmailError("The email could not be sent. Check the server's email settings.") from exc
+        raise EmailError("The email could not be sent. The site owner can see the reason in the server's email settings.", detail) from exc
     with _LOCK:
         _HEALTH.update(last_success=time.time())
 
@@ -195,9 +227,19 @@ def _code_hash(user_id: int, code: str) -> str:
     return hmac.new(key, f"{user_id}:{code}".encode(), hashlib.sha256).hexdigest()
 
 
+def _opted_in(row: dict, user_id: int, account_email: str) -> bool:
+    """Opted in AND the code was confirmed at the address mail goes to now. If the destination changed
+    since (e.g. EMAIL_ALERTS_TO was set or removed) a fresh confirmation is needed."""
+    if not row.get("email_alerts"):
+        return False
+    confirmed = str(row.get("email_confirmed_to") or account_email).strip().lower()
+    return confirmed == recipient(user_id, account_email).strip().lower()
+
+
 def status(user: dict) -> dict[str, object]:
-    row = db.fetch_one("SELECT email_alerts FROM users WHERE id=?", (int(user["id"]),)) or {}
-    return {"available": configured(), "enabled": bool(row.get("email_alerts")), "address": mask(str(user["email"]))}
+    uid = int(user["id"])
+    row = db.fetch_one("SELECT email_alerts, email_confirmed_to FROM users WHERE id=?", (uid,)) or {}
+    return {"available": configured(), "enabled": _opted_in(row, uid, str(user["email"])), "address": mask(recipient(uid, str(user["email"])))}
 
 
 REQUEST_PER_IP = (10, 60 * 60)
@@ -214,7 +256,7 @@ def request_code(user: dict, ip: str = "") -> None:
     db.execute("UPDATE users SET email_code_hash=?, email_code_expires=?, email_code_attempts=0 WHERE id=?",
                (_code_hash(uid, code), int(time.time()) + CODE_TTL_SECONDS, uid))
     try:
-        send(str(user["email"]), f"{APP_NAME}: your confirmation code",
+        send(recipient(uid, str(user["email"])), f"{APP_NAME}: your confirmation code",
              f"Your confirmation code is {code}\n\nIt is valid for 15 minutes. Enter it in the app to turn on email alerts.\n"
              "If you did not ask for this, ignore this email: no alerts will be sent.")
     except EmailError:
@@ -238,12 +280,13 @@ def confirm(user: dict, code: str) -> None:
     if not re.fullmatch(r"\d{6}", code) or not hmac.compare_digest(str(stored), _code_hash(uid, code)):
         raise EmailError("That code is not correct.")
     # Only alerts created from now on are emailed: older ones were never consented to.
-    db.execute("UPDATE users SET email_alerts=1, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0, "
-               "email_last_event=(SELECT COALESCE(MAX(id), 0) FROM alert_events WHERE user_id=?) WHERE id=?", (uid, uid))
+    db.execute("UPDATE users SET email_alerts=1, email_confirmed_to=?, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0, "
+               "email_last_event=(SELECT COALESCE(MAX(id), 0) FROM alert_events WHERE user_id=?) WHERE id=?",
+               (recipient(uid, str(user["email"])).strip().lower(), uid, uid))
 
 
 def disable(user_id: int) -> None:
-    db.execute("UPDATE users SET email_alerts=0, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0 WHERE id=?", (user_id,))
+    db.execute("UPDATE users SET email_alerts=0, email_confirmed_to=NULL, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0 WHERE id=?", (user_id,))
 
 
 def send_test(user: dict) -> None:
@@ -251,7 +294,7 @@ def send_test(user: dict) -> None:
     if not status(user)["enabled"]:
         raise EmailError("Turn on email alerts first.")
     ratelimit.enforce(f"email:request:{uid}", *REQUEST_PER_USER, message="Too many email requests. Please try again later.")
-    send(str(user["email"]), f"{APP_NAME}: test alert", "This is a test. Email alerts are working. You will receive one digest after each daily scan when an alert fires.")
+    send(recipient(uid, str(user["email"])), f"{APP_NAME}: test alert", "This is a test. Email alerts are working. You will receive one digest after each daily scan when an alert fires.")
 
 
 def send_pending_digest(user_id: int) -> str:
@@ -263,8 +306,8 @@ def send_pending_digest(user_id: int) -> str:
     try:
         if not configured():
             return "none"
-        row = db.fetch_one("SELECT email, email_alerts, email_last_event FROM users WHERE id=?", (user_id,))
-        if not row or not row.get("email_alerts"):
+        row = db.fetch_one("SELECT email, email_alerts, email_confirmed_to, email_last_event FROM users WHERE id=?", (user_id,))
+        if not row or not _opted_in(row, user_id, str(row["email"])):
             return "none"
         events = db.fetch_all("SELECT id, message FROM alert_events WHERE user_id=? AND id>? ORDER BY id", (user_id, int(row.get("email_last_event") or 0)))
         if not events:
@@ -272,7 +315,7 @@ def send_pending_digest(user_id: int) -> str:
         lines = "\n".join(f"- {_clean(str(e['message']), 500)}" for e in events[:20])
         extra = f"\n(and {len(events) - 20} more in the app)" if len(events) > 20 else ""
         n = len(events)
-        send(str(row["email"]), f"{APP_NAME}: {n} alert{'s' if n != 1 else ''}",
+        send(recipient(user_id, str(row["email"])), f"{APP_NAME}: {n} alert{'s' if n != 1 else ''}",
              f"New alerts:\n\n{lines}{extra}\n\nTurn email alerts off any time under Alerts > Email alerts, or with the link below.",
              kind="digest", unsubscribe=unsubscribe_url(user_id))
         try:
