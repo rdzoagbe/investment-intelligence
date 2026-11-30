@@ -176,17 +176,144 @@ def test_email_failure_never_breaks_the_daily_job(monkeypatch):
     assert result["alerts_created"] == 1 and result["emails_sent"] == 0 and result["emails_failed"] == 1
 
 
-def test_disable_stops_digests_and_daily_cap_applies(monkeypatch):
+def test_disable_stops_digests_and_daily_caps_apply(monkeypatch):
     client = TestClient(app)
     h, u = register(client)
     opt_in(client, h)
     assert client.delete("/api/me/email-alerts", headers=h).json()["enabled"] is False
-    assert emailer.send_digest(int(u["id"]), ["x"]) is False
+    db.execute("INSERT INTO alert_events(user_id,rule_id,symbol,message,is_read,created_at) VALUES (?,?,?,?,?,?)", (u["id"], None, "AAPL", "x", 0, 0))
+    assert emailer.send_pending_digest(int(u["id"])) == "none"
     monkeypatch.setenv("EMAIL_MAX_PER_DAY", "1")
     emailer.reset_for_tests()
-    emailer.send("o@example.com", "s", "b")
+    emailer.send("o@example.com", "s", "b", kind="digest")
     with pytest.raises(emailer.EmailError):
-        emailer.send("o@example.com", "s", "b")
+        emailer.send("o@example.com", "s", "b", kind="digest")
+    emailer.send("o@example.com", "s", "b", kind="confirm")  # confirmation mails have their own budget
+
+
+def test_confirmation_spam_cannot_use_up_the_digest_budget(monkeypatch):
+    monkeypatch.setenv("EMAIL_MAX_CONFIRM_PER_DAY", "2")
+    emailer.send("a@example.com", "s", "b")
+    emailer.send("a@example.com", "s", "b")
+    with pytest.raises(emailer.EmailError):
+        emailer.send("a@example.com", "s", "b")
+    emailer.send("a@example.com", "s", "b", kind="digest")  # digests unaffected
+
+
+def test_failed_send_gives_back_its_own_reservation(monkeypatch):
+    monkeypatch.setenv("EMAIL_MAX_PER_DAY", "1")
+    FakeSMTP.fail = True
+    with pytest.raises(emailer.EmailError):
+        emailer.send("a@example.com", "s", "b", kind="digest")
+    FakeSMTP.fail = False
+    emailer.send("a@example.com", "s", "b", kind="digest")  # the failed attempt did not consume the cap
+
+
+def make_rule(uid, symbol="AAPL"):
+    db.execute("INSERT INTO alert_rules (user_id, symbol, kind, threshold, active, created_at) VALUES (?, ?, 'SCORE_ABOVE', 1, 1, 0)", (uid, symbol))
+
+
+def test_alerts_created_while_the_app_was_open_are_still_emailed(monkeypatch):
+    client = TestClient(app)
+    h, u = register(client)
+    opt_in(client, h)
+    FakeSMTP.sent.clear()
+    make_rule(u["id"])
+    assert client.get("/api/me/alerts", headers=h).status_code == 200  # the page load creates the event (cooldown starts)
+    monkeypatch.setattr(monitoring, "take_snapshot", lambda *a, **k: 0)
+    result = monitoring.run_daily_job()  # finds nothing new itself, but must still email the pending event
+    assert result["emails_sent"] == 1 and "AAPL" in FakeSMTP.sent[0].get_content()
+
+
+def test_failed_digest_is_retried_and_old_alerts_are_not_emailed(monkeypatch):
+    client = TestClient(app)
+    h, u = register(client)
+    db.execute("INSERT INTO alert_events(user_id,rule_id,symbol,message,is_read,created_at) VALUES (?,?,?,?,?,?)", (u["id"], None, "OLD", "old alert before opt-in", 0, 0))
+    opt_in(client, h)
+    FakeSMTP.sent.clear()
+    make_rule(u["id"])
+    monkeypatch.setattr(monitoring, "take_snapshot", lambda *a, **k: 0)
+    FakeSMTP.fail = True
+    assert monitoring.run_daily_job()["emails_failed"] == 1
+    FakeSMTP.fail = False
+    assert monitoring.run_daily_job()["emails_sent"] == 1
+    body = FakeSMTP.sent[-1].get_content()
+    assert "AAPL" in body and "old alert before opt-in" not in body
+    assert monitoring.run_daily_job()["emails_sent"] == 0  # delivered once, not again
+
+
+def test_hung_email_server_stops_after_three_failures(monkeypatch):
+    client = TestClient(app)
+    monkeypatch.setattr(monitoring, "take_snapshot", lambda *a, **k: 0)
+    for i in range(5):
+        h, u = register(client, f"bulk{i}@example.com")
+        opt_in(client, h)
+        make_rule(u["id"])
+    FakeSMTP.fail = True
+    emailer.reset_for_tests()
+    FakeSMTP.calls.clear()
+    result = monitoring.run_daily_job()
+    assert result["emails_failed"] == 3 and result["emails_skipped"] == 2
+
+
+def test_confirmation_mail_requests_are_limited_per_network_address():
+    client = TestClient(app)
+    codes = 0
+    from app.auth import create_user, issue_token
+    for i in range(12):
+        user, _ = create_user("Bulk", f"ipcheck{i}@example.com", "long-enough-1", terms_accepted_at=1)  # skips the sign-up limiter
+        h = {"Authorization": f"Bearer {issue_token(int(user['id']), 0)}"}
+        r = client.post("/api/me/email-alerts/request", headers=h)
+        codes += r.status_code == 200
+        if r.status_code == 429:
+            break
+    assert codes == emailer.REQUEST_PER_IP[0] and r.status_code == 429
+
+
+def test_one_click_unsubscribe(monkeypatch):
+    monkeypatch.setenv("PUBLIC_API_URL", "https://api.example.com")
+    client = TestClient(app)
+    h, u = register(client)
+    opt_in(client, h)
+    FakeSMTP.sent.clear()
+    make_rule(u["id"])
+    monkeypatch.setattr(monitoring, "take_snapshot", lambda *a, **k: 0)
+    assert monitoring.run_daily_job()["emails_sent"] == 1
+    mail = FakeSMTP.sent[0]
+    url = mail["List-Unsubscribe"].strip("<>")
+    assert url.startswith("https://api.example.com/api/email/unsubscribe?u=") and mail["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+    assert url in mail.get_content()
+    path = url.replace("https://api.example.com", "")
+    assert client.get("/api/me/email-alerts", headers=h).json()["enabled"] is True
+    page = client.get(path)  # opening the link (e.g. a mail scanner) must NOT unsubscribe
+    assert page.status_code == 200 and "<form" in page.text and client.get("/api/me/email-alerts", headers=h).json()["enabled"] is True
+    assert client.post(path.replace("t=", "t=0")).status_code == 200 and "not valid" in client.post(path.replace("t=", "t=0")).text
+    assert client.get("/api/me/email-alerts", headers=h).json()["enabled"] is True  # bad token changes nothing
+    assert "Done" in client.post(path).text
+    assert client.get("/api/me/email-alerts", headers=h).json()["enabled"] is False
+
+
+def test_unsubscribe_works_on_a_private_site_and_non_owners_can_withdraw(monkeypatch):
+    client = TestClient(app)
+    h1, u1 = register(client, "own@example.com")
+    h2, u2 = register(client, "non@example.com")
+    opt_in(client, h2)
+    monkeypatch.setenv("OWNER_USER_IDS", str(u1["id"]))
+    assert client.get("/api/me/email-alerts", headers=h2).status_code == 403
+    assert client.delete("/api/me/email-alerts", headers=h2).status_code == 200  # consent can always be withdrawn
+    token = emailer.unsubscribe_token(int(u1["id"]))
+    assert client.get(f"/api/email/unsubscribe?u={u1['id']}&t={token}").status_code == 200  # public path
+    assert client.delete("/api/me/email-alerts").status_code == 401  # but never without a login
+
+
+def test_digest_function_never_raises_on_unexpected_errors(monkeypatch):
+    client = TestClient(app)
+    h, u = register(client)
+    opt_in(client, h)
+    make_rule(u["id"])
+    db.execute("INSERT INTO alert_events(user_id,rule_id,symbol,message,is_read,created_at) VALUES (?,?,?,?,?,?)", (u["id"], None, "AAPL", "x", 0, 0))
+    monkeypatch.setattr(emailer, "send", lambda *a, **k: (_ for _ in ()).throw(ValueError("odd")))
+    assert emailer.send_pending_digest(int(u["id"])) == "failed"
 
 
 def test_header_injection_is_not_possible():

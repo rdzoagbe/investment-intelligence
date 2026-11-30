@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 import os
 import re
@@ -8,7 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Query, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
@@ -58,7 +59,7 @@ async def limit_body_size(request: Request, call_next):
 # Private mode (OWNER_USER_IDS set): the API serves data only to those accounts and sign-up is
 # closed. Needed for data licensed for personal use only (e.g. Tiingo's free plan). These
 # paths stay reachable so anyone can sign in, see the status page, or export/delete an account.
-PRIVATE_OPEN_PATHS = {"/api/health", "/api/status", "/api/auth/login", "/api/auth/register", "/api/auth/me",
+PRIVATE_OPEN_PATHS = {"/api/email/unsubscribe", "/api/health", "/api/status", "/api/auth/login", "/api/auth/register", "/api/auth/me",
                       "/api/auth/logout", "/api/me/export", "/api/me/account", "/api/jobs/daily-scan"}
 PRIVATE_MESSAGE = "This deployment is private: its market data is licensed for the owner's personal use only."
 
@@ -69,6 +70,8 @@ async def private_mode_gate(request: Request, call_next):
     path = request.url.path.rstrip("/") or "/"
     if not owners or request.method == "OPTIONS" or not path.startswith("/api/") or path in PRIVATE_OPEN_PATHS:
         return await call_next(request)
+    if path == "/api/me/email-alerts" and request.method == "DELETE":
+        return await call_next(request)  # anyone can withdraw consent to email, even on a private site (still needs a valid login)
     header = request.headers.get("authorization") or ""
     if not header.lower().startswith("bearer "):
         return JSONResponse({"detail": "Authentication required. " + PRIVATE_MESSAGE}, status_code=401)
@@ -379,8 +382,8 @@ def _email_call(fn, *args) -> None:
 def my_email_status(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
     return emailer.status(user)
 @app.post("/api/me/email-alerts/request")
-def my_email_request(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
-    _email_call(emailer.request_code, user)
+def my_email_request(http_request: Request, user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
+    _email_call(emailer.request_code, user, ratelimit.client_ip(http_request))
     return {"sent_to": emailer.mask(str(user["email"])), "valid_minutes": emailer.CODE_TTL_SECONDS // 60}
 @app.post("/api/me/email-alerts/confirm")
 def my_email_confirm(body: EmailCode, user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
@@ -394,6 +397,28 @@ def my_email_test(user: dict[str, object] = Depends(current_user)) -> dict[str, 
 def my_email_disable(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
     emailer.disable(int(user["id"]))
     return emailer.status(user)
+_UNSUB_STYLE = "font-family:system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;line-height:1.5"
+
+
+def _unsub_html(message: str, form_action: str = "") -> HTMLResponse:
+    form = (f'<form method="post" action="{html.escape(form_action)}"><button type="submit" style="font-size:1rem;padding:.6rem 1rem">Stop these emails</button></form>' if form_action else "")
+    return HTMLResponse(f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Email alerts</title>'
+                        f'<body style="{_UNSUB_STYLE}"><h1>Email alerts</h1><p>{html.escape(message)}</p>{form}</body>')
+
+
+@app.get("/api/email/unsubscribe", include_in_schema=False)
+def unsubscribe_page(u: int, t: str) -> HTMLResponse:
+    # GET only shows a button: mail scanners that open links must not unsubscribe anyone by accident.
+    if not emailer.unsubscribe_valid(u, t):
+        return _unsub_html("This link is not valid. You can turn email alerts off in the app under Alerts.")
+    return _unsub_html("Stop alert emails for this account?", f"/api/email/unsubscribe?u={int(u)}&t={t}")
+@app.post("/api/email/unsubscribe", include_in_schema=False)
+def unsubscribe_do(u: int, t: str) -> HTMLResponse:
+    # Also the RFC 8058 one-click target (List-Unsubscribe-Post).
+    if not emailer.unsubscribe_valid(u, t):
+        return _unsub_html("This link is not valid. You can turn email alerts off in the app under Alerts.")
+    emailer.disable(int(u))
+    return _unsub_html("Done. You will not receive alert emails any more. You can turn them on again in the app.")
 @app.get("/api/me/track-record")
 def my_track_record(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
     return monitoring.user_track_record(int(user["id"]))
