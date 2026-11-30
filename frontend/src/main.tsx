@@ -251,7 +251,7 @@ function CommandCenter({ mode, universe, rows, search, markets, dashError, onOpe
   return <>
     <section className="kpis">
       <Kpi title="Research universe" value={`${universe.length} assets`} sub="US, European and Ghana equities" />
-      <Kpi title="Live price coverage" value={`${live} / ${universe.length}`} sub={live ? "Quotes from Yahoo Finance" : "No live quotes in this view"} />
+      <Kpi title="Live price coverage" value={`${live} / ${universe.length}`} sub={live ? `Quotes from ${liveProviders(universe)}` : "No live quotes in this view"} />
       <Kpi title="Highest model score" value={best ? `${best.score}` : "—"} sub={best ? `${best.name} (${best.symbol})` : ""} />
       <Kpi title="Data mode" value={mode.kind === "api" ? "API" : "DEMO"} sub={mode.kind === "api" ? "Server-side calculations" : "Bundled illustrative snapshot"} />
     </section>
@@ -496,13 +496,24 @@ function NotBuilt({ title, text }: { title: string; text: string }) {
 }
 
 // ---------- Side panels ----------
+/** Names of the providers that actually supplied the LIVE prices in this view (never a fixed guess). */
+function liveProviders(scan: ScanItem[]): string {
+  const names = new Set<string>();
+  for (const a of scan) {
+    if (a.price_status !== "LIVE") continue;
+    const src = (a.price_source || "").toLowerCase();
+    names.add(src.startsWith("tiingo") ? "Tiingo" : src.startsWith("yahoo") ? "Yahoo Finance" : a.price_source || "provider");
+  }
+  return [...names].sort().join(", ");
+}
+
 function SourcesPanel({ mode, scan }: { mode: Mode; scan: ScanItem[] }) {
   const live = scan.filter(a => a.price_status === "LIVE").length;
   const sec = scan.filter(a => a.fundamental_inputs.status === "LIVE").length;
   const partial = scan.filter(a => a.fundamental_inputs.status === "PARTIAL").length;
   return <div className="side card pad"><Header title="Data sources" />
     <ul className="sources">
-      <li><span className={`dot ${live === scan.length && live ? "st-live" : live ? "st-partial" : "st-demo"}`} />Prices: {live ? `${live} of ${scan.length} live (Yahoo Finance)` : "demo values"}</li>
+      <li><span className={`dot ${live === scan.length && live ? "st-live" : live ? "st-partial" : "st-demo"}`} />Prices: {live ? `${live} of ${scan.length} live (${liveProviders(scan)})` : "demo values"}</li>
       <li><span className={`dot ${sec ? "st-live" : partial ? "st-partial" : "st-demo"}`} />Fundamentals: {sec || partial ? `${sec} fully${partial ? `, ${partial} partly` : ""} from SEC EDGAR` : "demo values"}</li>
       <li><span className={`dot ${scan.some(a => a.market_inputs?.momentum_source.startsWith("12-1")) ? "st-live" : "st-demo"}`} />Momentum: {scan.some(a => a.market_inputs?.momentum_source.startsWith("12-1")) ? "from live price history" : "seed values"}</li>
       <li><span className="dot st-demo" />Sentiment: seed values (no live source yet)</li>
