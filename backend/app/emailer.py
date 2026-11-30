@@ -275,7 +275,10 @@ def send_pending_digest(user_id: int) -> str:
         send(str(row["email"]), f"{APP_NAME}: {n} alert{'s' if n != 1 else ''}",
              f"New alerts:\n\n{lines}{extra}\n\nTurn email alerts off any time under Alerts > Email alerts, or with the link below.",
              kind="digest", unsubscribe=unsubscribe_url(user_id))
-        db.execute("UPDATE users SET email_last_event=? WHERE id=?", (int(events[-1]["id"]), user_id))
+        try:
+            db.execute("UPDATE users SET email_last_event=? WHERE id=?", (int(events[-1]["id"]), user_id))
+        except Exception as exc:  # noqa: BLE001 - the email WAS sent; at worst the next run repeats it
+            log.warning("digest watermark not saved: %s", type(exc).__name__)
         return "sent"
     except Exception as exc:  # noqa: BLE001 - email must never break the daily job
         if not isinstance(exc, EmailError):

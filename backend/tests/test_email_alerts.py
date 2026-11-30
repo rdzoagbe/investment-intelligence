@@ -331,3 +331,32 @@ def test_non_owner_cannot_use_email_alerts_in_private_mode(monkeypatch):
     monkeypatch.setenv("OWNER_USER_IDS", str(u1["id"]))
     assert client.get("/api/me/email-alerts", headers=h1).status_code == 200
     assert client.post("/api/me/email-alerts/request", headers=h2).status_code == 403
+
+
+def test_migration_backfills_watermark_for_already_opted_in_users():
+    client = TestClient(app)
+    h, u = register(client)
+    opt_in(client, h)
+    for i in range(3):
+        db.execute("INSERT INTO alert_events(user_id,rule_id,symbol,message,is_read,created_at) VALUES (?,?,?,?,?,?)", (u["id"], None, "AAPL", f"old {i}", 0, 0))
+    newest = db.fetch_one("SELECT MAX(id) AS m FROM alert_events WHERE user_id=?", (u["id"],))["m"]
+    with db.connection() as conn:  # simulate a database from before the column existed
+        conn.execute("ALTER TABLE users DROP COLUMN email_last_event")
+    db._initialised.clear()  # next connection re-runs the migration
+    row = db.fetch_one("SELECT email_last_event FROM users WHERE id=?", (u["id"],))
+    assert row["email_last_event"] == newest
+    FakeSMTP.sent.clear()
+    assert emailer.send_pending_digest(int(u["id"])) == "none"  # nothing old is emailed
+
+
+def test_digest_counts_as_sent_even_if_saving_the_watermark_fails(monkeypatch):
+    client = TestClient(app)
+    h, u = register(client)
+    opt_in(client, h)
+    db.execute("INSERT INTO alert_events(user_id,rule_id,symbol,message,is_read,created_at) VALUES (?,?,?,?,?,?)", (u["id"], None, "AAPL", "new", 0, 0))
+    real = db.execute
+    def flaky(query, params=()):
+        if "email_last_event=?" in query: raise RuntimeError("locked")
+        return real(query, params)
+    monkeypatch.setattr(db, "execute", flaky)
+    assert emailer.send_pending_digest(int(u["id"])) == "sent"

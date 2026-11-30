@@ -108,6 +108,7 @@ def engine() -> str:
 
 def _migrate(conn: Any, postgres: bool, integer: str) -> None:
     """Idempotent in-place upgrades for databases created by earlier versions."""
+    added: set[tuple[str, str]] = set()
     if postgres:
         # Check the catalogue first: ALTER TABLE / CREATE INDEX take table locks even when they
         # turn out to be no-ops, so on an up-to-date database this path must not issue them.
@@ -116,6 +117,7 @@ def _migrate(conn: Any, postgres: bool, integer: str) -> None:
         for table, column, definition in _ADDED_COLUMNS:
             if (table, column) not in present:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition.format(int=integer)}")
+                added.add((table, column))
         indexes = {r["indexname"] for r in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()").fetchall()}
         for name, table in _INDEXES:
             if name not in indexes:
@@ -135,8 +137,17 @@ def _migrate(conn: Any, postgres: bool, integer: str) -> None:
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition.format(int=integer)}")
+                added.add((table, column))
         for name, table in _INDEXES:
             conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}(user_id)")
+    _backfill(conn, added)
+
+
+def _backfill(conn: Any, added: set[tuple[str, str]]) -> None:
+    """One-time data fixes tied to a column being added (runs only on the migration that adds it)."""
+    if ("users", "email_last_event") in added:
+        # Users who were already opted in must not get their whole alert history in their first digest.
+        conn.execute("UPDATE users SET email_last_event=(SELECT COALESCE(MAX(id), 0) FROM alert_events WHERE alert_events.user_id=users.id) WHERE email_alerts=1")
 
 
 def _bootstrap(conn: Any, postgres: bool, pk: str, integer: str) -> None:
