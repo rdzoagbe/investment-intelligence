@@ -42,13 +42,18 @@ services:
       # Without these the alerts stay in the app. TLS is required (port 587 STARTTLS or 465 SSL).
       - key: SMTP_HOST
         sync: false
+      # Render's FREE plan blocks outbound SMTP ports 25/465/587 (render.com/docs/free): with Resend use 2587.
       - key: SMTP_PORT
-        value: "587"
+        value: "2587"
       - key: SMTP_USER
         sync: false
       - key: SMTP_PASSWORD
         sync: false
       - key: SMTP_FROM
+        sync: false
+      # Optional (personal deployments): send alert emails here instead of each account's own address.
+      # Only applies to owner accounts when OWNER_USER_IDS is set.
+      - key: EMAIL_ALERTS_TO
         sync: false
       # Comma-separated account ids (Settings > My data shows yours). Empty = public site.
       - key: OWNER_USER_IDS

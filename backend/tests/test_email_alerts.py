@@ -13,8 +13,11 @@ class FakeSMTP:
     sent: list = []
     fail = False
     calls: list = []
+    connect_exc: BaseException | None = None
+    send_exc: BaseException | None = None
 
     def __init__(self, host, port, timeout=None, context=None):
+        if FakeSMTP.connect_exc is not None: raise FakeSMTP.connect_exc
         self.host, self.port, self.tls, self.context = host, port, False, context
         FakeSMTP.calls.append(("connect", host, port, type(self).__name__))
     def __enter__(self): return self
@@ -24,6 +27,7 @@ class FakeSMTP:
         assert self.tls or self.port == 465, "credentials must never be sent without TLS"
         FakeSMTP.calls.append(("login", user))
     def send_message(self, message):
+        if FakeSMTP.send_exc is not None: raise FakeSMTP.send_exc
         if FakeSMTP.fail: raise smtplib.SMTPException("boom with secret-pass")
         FakeSMTP.sent.append(message)
 
@@ -35,6 +39,7 @@ class FakeSMTPSSL(FakeSMTP):
 @pytest.fixture(autouse=True)
 def smtp(monkeypatch):
     FakeSMTP.sent, FakeSMTP.fail, FakeSMTP.calls = [], False, []
+    FakeSMTP.connect_exc = FakeSMTP.send_exc = None
     monkeypatch.setattr(emailer.smtplib, "SMTP", FakeSMTP)
     monkeypatch.setattr(emailer.smtplib, "SMTP_SSL", FakeSMTPSSL)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
@@ -360,3 +365,43 @@ def test_digest_counts_as_sent_even_if_saving_the_watermark_fails(monkeypatch):
         return real(query, params)
     monkeypatch.setattr(db, "execute", flaky)
     assert emailer.send_pending_digest(int(u["id"])) == "sent"
+
+
+def test_errors_explain_the_real_reason_without_leaking_anything():
+    secret = "secret-pass"
+    cases = [
+        (smtplib.SMTPAuthenticationError(535, secret.encode()), "rejected the login"),
+        (smtplib.SMTPRecipientsRefused({"a@b.com": (550, secret.encode())}), "refused the sender or recipient"),
+        (TimeoutError(secret), "Could not reach the email server"),
+    ]
+    for exc, expected in cases:
+        FakeSMTP.connect_exc, FakeSMTP.send_exc = (exc, None) if isinstance(exc, TimeoutError) else (None, exc)
+        with pytest.raises(emailer.EmailError) as caught:
+            emailer.send("a@example.com", "s", "b")
+        assert expected in str(caught.value) and secret not in str(caught.value) and "a@example.com" not in str(caught.value)
+        emailer.reset_for_tests()
+    assert emailer.health()["last_error"] == "none"
+
+
+def test_alert_address_override_only_for_owners_of_a_private_site(monkeypatch):
+    client = TestClient(app)
+    h1, u1 = register(client, "yahoo-owner@example.com")
+    h2, u2 = register(client, "other-user@example.com")
+    monkeypatch.setenv("EMAIL_ALERTS_TO", "inbox@example.org")
+    # Public site: the override is ignored (nobody else's inbox can be targeted or spammed).
+    assert client.get("/api/me/email-alerts", headers=h1).json()["address"] == "y***@example.com"
+    monkeypatch.setenv("OWNER_USER_IDS", str(u1["id"]))
+    assert client.get("/api/me/email-alerts", headers=h1).json()["address"] == "i***@example.org"
+    assert emailer.recipient(int(u2["id"]), "other-user@example.com") == "other-user@example.com"  # not an owner
+    assert client.post("/api/me/email-alerts/request", headers=h1).status_code == 200
+    assert FakeSMTP.sent[-1]["To"] == "inbox@example.org"
+    assert client.post("/api/me/email-alerts/confirm", headers=h1, json={"code": code_from_mail()}).status_code == 200
+    FakeSMTP.sent.clear()
+    db.execute("INSERT INTO alert_events(user_id,rule_id,symbol,message,is_read,created_at) VALUES (?,?,?,?,?,?)", (u1["id"], None, "AAPL", "alert text", 0, 0))
+    assert emailer.send_pending_digest(int(u1["id"])) == "sent" and FakeSMTP.sent[0]["To"] == "inbox@example.org"
+
+
+def test_invalid_override_is_ignored(monkeypatch):
+    monkeypatch.setenv("OWNER_USER_IDS", "1")
+    monkeypatch.setenv("EMAIL_ALERTS_TO", "not an address\r\nBcc: x@example.com")
+    assert emailer.recipient(1, "me@example.com") == "me@example.com"
