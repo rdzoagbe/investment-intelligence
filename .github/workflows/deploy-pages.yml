@@ -36,6 +36,11 @@ jobs:
         env:
           # The site is served from /<repo>/, so asset URLs must include that prefix.
           GITHUB_PAGES: "true"
+          # Optional repository VARIABLE (Settings > Secrets and variables > Actions > Variables):
+          # the address of the API server, e.g. https://<your-service>.onrender.com . When set, this
+          # page is the real app (it opens instantly and talks to the API); when empty it stays a
+          # static demo with bundled illustrative data.
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL }}
       - name: Configure Pages
         uses: actions/configure-pages@v5
       - name: Upload Pages artifact
