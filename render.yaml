@@ -38,6 +38,18 @@ services:
       # see data, sign-up closed) or TIINGO_LICENSE=commercial (your plan allows redistribution).
       - key: TIINGO_API_KEY
         sync: false
+      # Optional: email alerts through any SMTP service (Resend, Brevo, Gmail app password...).
+      # Without these the alerts stay in the app. TLS is required (port 587 STARTTLS or 465 SSL).
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
       # Comma-separated account ids (Settings > My data shows yours). Empty = public site.
       - key: OWNER_USER_IDS
         sync: false

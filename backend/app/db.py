@@ -85,6 +85,11 @@ _ADDED_COLUMNS = (
     # read with userdata.LEGACY_CURRENCY (ASML/SAP used to be priced from their USD ADRs).
     ("holdings", "currency", "TEXT"),
     ("paper_orders", "currency", "TEXT"),
+    # Email alerts: opt-in flag plus the pending confirmation code (stored only as a keyed hash).
+    ("users", "email_alerts", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "email_code_hash", "TEXT"),
+    ("users", "email_code_expires", "{int}"),
+    ("users", "email_code_attempts", "INTEGER NOT NULL DEFAULT 0"),
 )
 _INDEXES = (
     ("idx_holdings_user", "holdings"),

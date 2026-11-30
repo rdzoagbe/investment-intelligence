@@ -381,7 +381,8 @@ def export_user_data(user_id: int) -> dict[str, object]:
             "paper_orders": db.fetch_all("SELECT * FROM paper_orders WHERE user_id=? ORDER BY id", (user_id,)),
             "alert_rules": db.fetch_all("SELECT * FROM alert_rules WHERE user_id=? ORDER BY id", (user_id,)),
             "alert_events": db.fetch_all("SELECT * FROM alert_events WHERE user_id=? ORDER BY id", (user_id,)),
-            "assistant_history": db.fetch_all("SELECT * FROM assistant_queries WHERE user_id=? ORDER BY id", (user_id,))}
+            "assistant_history": db.fetch_all("SELECT * FROM assistant_queries WHERE user_id=? ORDER BY id", (user_id,)),
+            "settings": {"email_alerts": bool((db.fetch_one("SELECT email_alerts FROM users WHERE id=?", (user_id,)) or {}).get("email_alerts"))}}
 
 
 def delete_user_data(user_id: int, delete_account: bool = False) -> None:

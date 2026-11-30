@@ -15,7 +15,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 
-from . import db, tiingo, userdata
+from . import db, emailer, tiingo, userdata
 from .data import ASSETS, get_asset
 from .engine import band_label, scanner, score_asset
 from .history import price_history
@@ -222,8 +222,19 @@ def run_daily_job() -> dict[str, object]:
         # Private mode: data is licensed for the owners only, so alerts (which quote prices) are
         # not generated for other accounts that existed before the site was made private.
         users = [u for u in users if str(u["user_id"]) in owners]
-    created = sum(evaluate_user(int(u["user_id"])) for u in users)
-    return {"snapshots_stored": stored, "users_checked": len(users), "alerts_created": created, "ran_at": int(time.time())}
+    created = emailed = email_failed = 0
+    for u in users:
+        uid = int(u["user_id"])
+        last = db.fetch_one("SELECT MAX(id) AS m FROM alert_events WHERE user_id=?", (uid,))
+        before = int((last or {}).get("m") or 0)
+        made = evaluate_user(uid)
+        created += made
+        if made and emailer.configured():
+            fresh = db.fetch_all("SELECT message FROM alert_events WHERE user_id=? AND id>? ORDER BY id", (uid, before))
+            if fresh:
+                if emailer.send_digest(uid, [str(r["message"]) for r in fresh]): emailed += 1
+                elif db.fetch_one("SELECT 1 AS x FROM users WHERE id=? AND email_alerts=1", (uid,)): email_failed += 1
+    return {"snapshots_stored": stored, "users_checked": len(users), "alerts_created": created, "emails_sent": emailed, "emails_failed": email_failed, "ran_at": int(time.time())}
 
 
 # ---------- Track records ----------

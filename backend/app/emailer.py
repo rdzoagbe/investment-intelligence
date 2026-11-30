@@ -1,0 +1,226 @@
+"""Alert emails over standard SMTP (works with Resend, Brevo, Gmail app passwords, ...).
+
+Safety rules built in:
+  * Opt-in with confirmation: a user only gets alert emails after entering a 6-digit code that
+    was sent to their account address. Nobody can sign up with someone else's address and have
+    that person emailed.
+  * Plain-text only, one digest per user per daily run, a global daily cap (EMAIL_MAX_PER_DAY),
+    and a per-user limit on confirmation / test emails.
+  * TLS is mandatory (STARTTLS or implicit SSL); credentials come from environment variables
+    and never appear in logs, responses or the status page.
+  * Messages are built with email.message.EmailMessage, which refuses header injection.
+
+Environment: SMTP_HOST, SMTP_PORT (default 587; 465 means implicit SSL), SMTP_USER, SMTP_PASSWORD,
+SMTP_FROM (defaults to SMTP_USER), optional PUBLIC_APP_URL shown in the footer.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import os
+import re
+import secrets
+import smtplib
+import ssl
+import threading
+import time
+from email.message import EmailMessage
+from email.utils import formataddr
+
+from . import auth, db, ratelimit
+
+log = logging.getLogger("investment_intelligence")
+
+CODE_TTL_SECONDS = 15 * 60
+CODE_MAX_ATTEMPTS = 5
+REQUEST_PER_USER = (3, 60 * 60)   # confirmation codes / test emails
+APP_NAME = "Investment Intelligence"
+_ADDRESS = re.compile(r"^[^@\s<>\",;]+@[^@\s<>\",;]+\.[^@\s<>\",;]+$")
+
+
+class EmailError(Exception):
+    """Sending failed or email is not available. The message is safe to show to the user."""
+
+
+def _bare(sender: str) -> str:
+    """The address inside 'Name <addr>', or the value itself."""
+    match = re.search(r"<([^<>]+)>\s*$", sender)
+    return (match.group(1) if match else sender).strip()
+
+
+def _config() -> dict[str, object] | None:
+    host = os.getenv("SMTP_HOST", "").strip()
+    user = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "")
+    sender = os.getenv("SMTP_FROM", "").strip() or user
+    if not host or not password or not _ADDRESS.match(_bare(sender)):
+        return None
+    try:
+        port = int(os.getenv("SMTP_PORT", "587"))
+    except ValueError:
+        return None
+    return {"host": host, "port": port, "user": user, "password": password, "sender": sender}
+
+
+def configured() -> bool:
+    return _config() is not None
+
+
+_LOCK = threading.Lock()
+_SENT_TIMES: list[float] = []
+_HEALTH: dict[str, object] = {"last_success": None, "last_error": None, "last_error_at": None}
+
+
+def _daily_cap() -> int:
+    try:
+        return max(1, int(os.getenv("EMAIL_MAX_PER_DAY", "100")))
+    except ValueError:
+        return 100
+
+
+def health() -> dict[str, object]:
+    """Status for the Settings page. Contains no addresses and no secret values."""
+    now = time.time()
+    fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(t)) if isinstance(t, (int, float)) else "never"  # noqa: E731
+    with _LOCK:
+        sent = sum(1 for t in _SENT_TIMES if now - t < 86400)
+        h = dict(_HEALTH)
+    return {"configured": configured(), "sent_last_day": f"{sent} of {_daily_cap()}", "last_success": fmt(h["last_success"]),
+            "last_error": h["last_error"] or "none", "last_error_at": fmt(h["last_error_at"])}
+
+
+def reset_for_tests() -> None:
+    with _LOCK:
+        _SENT_TIMES.clear()
+        _HEALTH.update(last_success=None, last_error=None, last_error_at=None)
+
+
+def _clean(text: str, limit: int = 2000) -> str:
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)[:limit]
+
+
+def send(to: str, subject: str, body: str) -> None:
+    """Send one plain-text email. Raises EmailError (safe message) on any failure."""
+    cfg = _config()
+    if cfg is None:
+        raise EmailError("Email is not set up on this server.")
+    if not _ADDRESS.match(to or ""):
+        raise EmailError("The account email address is not valid.")
+    now = time.time()
+    with _LOCK:
+        _SENT_TIMES[:] = [t for t in _SENT_TIMES if now - t < 86400]
+        if len(_SENT_TIMES) >= _daily_cap():
+            raise EmailError("The daily email limit of this server was reached. Try again tomorrow.")
+        _SENT_TIMES.append(now)
+    footer = f"\n\n--\n{APP_NAME} is a research and education tool. Nothing here is investment advice."
+    url = os.getenv("PUBLIC_APP_URL", "").strip()
+    if url.startswith("https://"):
+        footer += f"\nOpen the app: {url}"
+    message = EmailMessage()
+    message["Subject"] = _clean(subject, 200).replace("\r", " ").replace("\n", " ")
+    sender = str(cfg["sender"])
+    message["From"] = sender if "<" in sender else formataddr((APP_NAME, sender))
+    message["To"] = to
+    message.set_content(_clean(body, 8000) + footer)
+    context = ssl.create_default_context()
+    try:
+        if int(cfg["port"]) == 465:  # type: ignore[arg-type]
+            client: smtplib.SMTP = smtplib.SMTP_SSL(str(cfg["host"]), 465, timeout=20, context=context)
+        else:
+            client = smtplib.SMTP(str(cfg["host"]), int(cfg["port"]), timeout=20)  # type: ignore[arg-type]
+        with client:
+            if int(cfg["port"]) != 465:  # type: ignore[arg-type]
+                client.starttls(context=context)  # TLS is mandatory: never send credentials in the clear
+            if cfg["user"]:
+                client.login(str(cfg["user"]), str(cfg["password"]))
+            client.send_message(message)
+    except (smtplib.SMTPException, OSError, ssl.SSLError) as exc:
+        with _LOCK:
+            if _SENT_TIMES:
+                _SENT_TIMES.pop()  # a failed attempt does not count against the daily cap
+            _HEALTH.update(last_error=type(exc).__name__, last_error_at=time.time())
+        log.warning("email send failed: %s", type(exc).__name__)
+        raise EmailError("The email could not be sent. Check the server's email settings.") from exc
+    with _LOCK:
+        _HEALTH.update(last_success=time.time())
+
+
+# --- per-user opt-in --------------------------------------------------------------------
+def mask(address: str) -> str:
+    local, _, domain = address.partition("@")
+    return f"{local[:1]}***@{domain}" if local and domain else "***"
+
+
+def _code_hash(user_id: int, code: str) -> str:
+    key = hashlib.sha256(("email-code:" + auth.JWT_SECRET).encode()).digest()
+    return hmac.new(key, f"{user_id}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def status(user: dict) -> dict[str, object]:
+    row = db.fetch_one("SELECT email_alerts FROM users WHERE id=?", (int(user["id"]),)) or {}
+    return {"available": configured(), "enabled": bool(row.get("email_alerts")), "address": mask(str(user["email"]))}
+
+
+def request_code(user: dict) -> None:
+    uid = int(user["id"])
+    if not configured():
+        raise EmailError("Email is not set up on this server yet.")
+    ratelimit.enforce(f"email:request:{uid}", *REQUEST_PER_USER, message="Too many email requests. Please try again later.")
+    code = f"{secrets.randbelow(10**6):06d}"
+    db.execute("UPDATE users SET email_code_hash=?, email_code_expires=?, email_code_attempts=0 WHERE id=?",
+               (_code_hash(uid, code), int(time.time()) + CODE_TTL_SECONDS, uid))
+    try:
+        send(str(user["email"]), f"{APP_NAME}: your confirmation code",
+             f"Your confirmation code is {code}\n\nIt is valid for 15 minutes. Enter it in the app to turn on email alerts.\n"
+             "If you did not ask for this, ignore this email: no alerts will be sent.")
+    except EmailError:
+        db.execute("UPDATE users SET email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0 WHERE id=?", (uid,))
+        raise
+
+
+def confirm(user: dict, code: str) -> None:
+    uid = int(user["id"])
+    code = (code or "").strip()
+    row = db.fetch_one("SELECT email_code_hash, email_code_expires, email_code_attempts FROM users WHERE id=?", (uid,)) or {}
+    stored, expires = row.get("email_code_hash"), row.get("email_code_expires")
+    if not stored or not expires or int(expires) < time.time():
+        raise EmailError("That code has expired. Ask for a new one.")
+    # Count the attempt BEFORE comparing, atomically, so parallel guesses cannot exceed the limit.
+    counted = db.fetch_one("UPDATE users SET email_code_attempts = email_code_attempts + 1 WHERE id=? AND email_code_attempts < ? RETURNING email_code_attempts",
+                           (uid, CODE_MAX_ATTEMPTS))
+    if counted is None:
+        db.execute("UPDATE users SET email_code_hash=NULL, email_code_expires=NULL WHERE id=?", (uid,))
+        raise EmailError("Too many wrong codes. Ask for a new one.")
+    if not re.fullmatch(r"\d{6}", code) or not hmac.compare_digest(str(stored), _code_hash(uid, code)):
+        raise EmailError("That code is not correct.")
+    db.execute("UPDATE users SET email_alerts=1, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0 WHERE id=?", (uid,))
+
+
+def disable(user_id: int) -> None:
+    db.execute("UPDATE users SET email_alerts=0, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0 WHERE id=?", (user_id,))
+
+
+def send_test(user: dict) -> None:
+    uid = int(user["id"])
+    if not status(user)["enabled"]:
+        raise EmailError("Turn on email alerts first.")
+    ratelimit.enforce(f"email:request:{uid}", *REQUEST_PER_USER, message="Too many email requests. Please try again later.")
+    send(str(user["email"]), f"{APP_NAME}: test alert", "This is a test. Email alerts are working. You will receive one digest after each daily scan when an alert fires.")
+
+
+def send_digest(user_id: int, messages: list[str]) -> bool:
+    """One digest for the alerts a daily run created. Only for users who opted in; never raises."""
+    if not messages or not configured():
+        return False
+    row = db.fetch_one("SELECT email, email_alerts FROM users WHERE id=?", (user_id,))
+    if not row or not row.get("email_alerts"):
+        return False
+    lines = "\n".join(f"- {_clean(m, 500)}" for m in messages[:20])
+    extra = f"\n(and {len(messages) - 20} more in the app)" if len(messages) > 20 else ""
+    try:
+        send(str(row["email"]), f"{APP_NAME}: {len(messages)} alert{'s' if len(messages) != 1 else ''}",
+             f"New alerts from your daily scan:\n\n{lines}{extra}\n\nTurn email alerts off any time under Alerts > Email alerts.")
+        return True
+    except EmailError:
+        return False

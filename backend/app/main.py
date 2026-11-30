@@ -17,7 +17,7 @@ from .auth import authenticate, create_user, issue_token, public_user, user_from
 import hmac
 
 from . import technicals
-from . import assistant, db, llm, market_data as market_data_module, monitoring, ratelimit, tiingo, userdata
+from . import assistant, db, emailer, llm, market_data as market_data_module, monitoring, ratelimit, tiingo, userdata
 from .backtest import BacktestConfig, run_backtest, trend_backtest
 from .history import price_history, statistics
 from .broker import gateway
@@ -120,6 +120,8 @@ class BrokerPreview(BaseModel):
     symbol: str = Field(min_length=1, max_length=15); side: str = Field(max_length=4); quantity: float = Field(gt=0, le=10_000); order_type: str = Field(default="MARKET", max_length=10)
 class BrokerApproval(BaseModel):
     preview_id: str = Field(min_length=1, max_length=64); human_approved: bool = False
+class EmailCode(BaseModel):
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 class PasswordConfirm(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
@@ -368,6 +370,30 @@ def my_alert_delete(rule_id: int, user: dict[str, object] = Depends(current_user
 def my_alerts_read(user: dict[str, object] = Depends(current_user)) -> dict[str, str]:
     monitoring.mark_read(int(user["id"]))
     return {"status": "ok"}
+def _email_call(fn, *args) -> None:
+    try: fn(*args)
+    except emailer.EmailError as exc: raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/me/email-alerts")
+def my_email_status(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
+    return emailer.status(user)
+@app.post("/api/me/email-alerts/request")
+def my_email_request(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
+    _email_call(emailer.request_code, user)
+    return {"sent_to": emailer.mask(str(user["email"])), "valid_minutes": emailer.CODE_TTL_SECONDS // 60}
+@app.post("/api/me/email-alerts/confirm")
+def my_email_confirm(body: EmailCode, user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
+    _email_call(emailer.confirm, user, body.code)
+    return emailer.status(user)
+@app.post("/api/me/email-alerts/test")
+def my_email_test(user: dict[str, object] = Depends(current_user)) -> dict[str, str]:
+    _email_call(emailer.send_test, user)
+    return {"status": "sent"}
+@app.delete("/api/me/email-alerts")
+def my_email_disable(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
+    emailer.disable(int(user["id"]))
+    return emailer.status(user)
 @app.get("/api/me/track-record")
 def my_track_record(user: dict[str, object] = Depends(current_user)) -> dict[str, object]:
     return monitoring.user_track_record(int(user["id"]))
@@ -397,6 +423,7 @@ def status() -> dict[str, object]:
         "access": {"private_mode": tiingo.private_mode(), "note": "OWNER_USER_IDS set: only those accounts can see data and sign-up is closed." if tiingo.private_mode() else "Public: anyone can sign up."},
         "market_data": {"mode": os.getenv("MARKET_DATA_MODE", "live"), "provider": market_data_module.provider_label(), **provider_health()},
         "tiingo": tiingo.health(),
+        "email": emailer.health(),
         "fundamentals": {"mode": os.getenv("FUNDAMENTALS_MODE", "live"), "sec_enabled": sec_user_agent() is not None, "note": "Set SEC_USER_AGENT to 'Name email@domain' to enable SEC EDGAR fundamentals."},
         "assistant": {"provider": llm.provider(), "daily_limit": int(os.getenv("ASSISTANT_DAILY_LIMIT", "20")), "note": "Set ANTHROPIC_API_KEY (or OPENAI_API_KEY) to enable generated answers; without one the assistant lists evidence only."},
         "daily_job": {"enabled": len(os.getenv("JOB_TOKEN", "")) >= 24},
