@@ -378,7 +378,8 @@ def test_errors_explain_the_real_reason_without_leaking_anything():
         FakeSMTP.connect_exc, FakeSMTP.send_exc = (exc, None) if isinstance(exc, TimeoutError) else (None, exc)
         with pytest.raises(emailer.EmailError) as caught:
             emailer.send("a@example.com", "s", "b")
-        assert expected in str(caught.value) and secret not in str(caught.value) and "a@example.com" not in str(caught.value)
+        assert expected in caught.value.detail and secret not in caught.value.detail and "a@example.com" not in caught.value.detail
+        assert expected not in str(caught.value) and "SMTP_" not in str(caught.value)  # what anyone may see stays generic
         emailer.reset_for_tests()
     assert emailer.health()["last_error"] == "none"
 
@@ -405,3 +406,34 @@ def test_invalid_override_is_ignored(monkeypatch):
     monkeypatch.setenv("OWNER_USER_IDS", "1")
     monkeypatch.setenv("EMAIL_ALERTS_TO", "not an address\r\nBcc: x@example.com")
     assert emailer.recipient(1, "me@example.com") == "me@example.com"
+
+
+def test_detailed_hints_only_for_the_owner_of_a_private_site(monkeypatch):
+    client = TestClient(app)
+    h1, u1 = register(client, "boss@example.com")
+    h2, u2 = register(client, "guest@example.com")
+    FakeSMTP.connect_exc = TimeoutError("x")
+    public = client.post("/api/me/email-alerts/request", headers=h2).json()["detail"]
+    assert "SMTP_" not in public and "Render" not in public  # public site: generic message for everyone
+    monkeypatch.setenv("OWNER_USER_IDS", str(u1["id"]))
+    emailer.reset_for_tests()
+    owner = client.post("/api/me/email-alerts/request", headers=h1).json()["detail"]
+    assert "SMTP_HOST" in owner and "2587" in owner
+
+
+def test_confirmation_is_bound_to_the_address_that_received_the_code(monkeypatch):
+    client = TestClient(app)
+    h, u = register(client, "bound@example.com")
+    monkeypatch.setenv("OWNER_USER_IDS", str(u["id"]))
+    opt_in(client, h)  # confirmed at the account address
+    assert client.get("/api/me/email-alerts", headers=h).json()["enabled"] is True
+    monkeypatch.setenv("EMAIL_ALERTS_TO", "elsewhere@example.org")  # destination changes afterwards
+    assert client.get("/api/me/email-alerts", headers=h).json()["enabled"] is False  # must confirm again
+    FakeSMTP.sent.clear()
+    db.execute("INSERT INTO alert_events(user_id,rule_id,symbol,message,is_read,created_at) VALUES (?,?,?,?,?,?)", (u["id"], None, "AAPL", "x", 0, 0))
+    assert emailer.send_pending_digest(int(u["id"])) == "none" and FakeSMTP.sent == []
+    assert client.post("/api/me/email-alerts/test", headers=h).status_code == 400
+    opt_in(client, h)  # new code goes to the new address
+    assert FakeSMTP.sent[-1]["To"] == "elsewhere@example.org"
+    monkeypatch.delenv("EMAIL_ALERTS_TO")
+    assert client.get("/api/me/email-alerts", headers=h).json()["enabled"] is False  # and back again needs a new code

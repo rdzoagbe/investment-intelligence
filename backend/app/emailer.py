@@ -48,7 +48,12 @@ _ADDRESS = re.compile(r"^[^@\s<>\",;]+@[^@\s<>\",;]+\.[^@\s<>\",;]+$")
 
 
 class EmailError(Exception):
-    """Sending failed or email is not available. The message is safe to show to the user."""
+    """Sending failed or email is not available. str(error) is safe to show to anyone; `detail`
+    (settings names, hosts' behaviour) is for the site owner only."""
+
+    def __init__(self, message: str, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail or message
 
 
 def _bare(sender: str) -> str:
@@ -198,7 +203,7 @@ def send(to: str, subject: str, body: str, kind: str = "confirm", unsubscribe: s
                 client.login(str(cfg["user"]), str(cfg["password"]))
             client.send_message(message)
     except (smtplib.SMTPException, OSError, ssl.SSLError) as exc:
-        hint = _hint(exc)
+        detail = _hint(exc)
         with _LOCK:
             try:
                 sent.remove(now)  # give back THIS call's reservation, not another thread's
@@ -206,7 +211,7 @@ def send(to: str, subject: str, body: str, kind: str = "confirm", unsubscribe: s
                 pass
             _HEALTH.update(last_error=type(exc).__name__, last_error_at=time.time())
         log.warning("email send failed: %s", type(exc).__name__)
-        raise EmailError(hint) from exc
+        raise EmailError("The email could not be sent. The site owner can see the reason in the server's email settings.", detail) from exc
     with _LOCK:
         _HEALTH.update(last_success=time.time())
 
@@ -222,9 +227,19 @@ def _code_hash(user_id: int, code: str) -> str:
     return hmac.new(key, f"{user_id}:{code}".encode(), hashlib.sha256).hexdigest()
 
 
+def _opted_in(row: dict, user_id: int, account_email: str) -> bool:
+    """Opted in AND the code was confirmed at the address mail goes to now. If the destination changed
+    since (e.g. EMAIL_ALERTS_TO was set or removed) a fresh confirmation is needed."""
+    if not row.get("email_alerts"):
+        return False
+    confirmed = str(row.get("email_confirmed_to") or account_email).strip().lower()
+    return confirmed == recipient(user_id, account_email).strip().lower()
+
+
 def status(user: dict) -> dict[str, object]:
-    row = db.fetch_one("SELECT email_alerts FROM users WHERE id=?", (int(user["id"]),)) or {}
-    return {"available": configured(), "enabled": bool(row.get("email_alerts")), "address": mask(recipient(int(user["id"]), str(user["email"])))}
+    uid = int(user["id"])
+    row = db.fetch_one("SELECT email_alerts, email_confirmed_to FROM users WHERE id=?", (uid,)) or {}
+    return {"available": configured(), "enabled": _opted_in(row, uid, str(user["email"])), "address": mask(recipient(uid, str(user["email"])))}
 
 
 REQUEST_PER_IP = (10, 60 * 60)
@@ -265,12 +280,13 @@ def confirm(user: dict, code: str) -> None:
     if not re.fullmatch(r"\d{6}", code) or not hmac.compare_digest(str(stored), _code_hash(uid, code)):
         raise EmailError("That code is not correct.")
     # Only alerts created from now on are emailed: older ones were never consented to.
-    db.execute("UPDATE users SET email_alerts=1, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0, "
-               "email_last_event=(SELECT COALESCE(MAX(id), 0) FROM alert_events WHERE user_id=?) WHERE id=?", (uid, uid))
+    db.execute("UPDATE users SET email_alerts=1, email_confirmed_to=?, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0, "
+               "email_last_event=(SELECT COALESCE(MAX(id), 0) FROM alert_events WHERE user_id=?) WHERE id=?",
+               (recipient(uid, str(user["email"])).strip().lower(), uid, uid))
 
 
 def disable(user_id: int) -> None:
-    db.execute("UPDATE users SET email_alerts=0, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0 WHERE id=?", (user_id,))
+    db.execute("UPDATE users SET email_alerts=0, email_confirmed_to=NULL, email_code_hash=NULL, email_code_expires=NULL, email_code_attempts=0 WHERE id=?", (user_id,))
 
 
 def send_test(user: dict) -> None:
@@ -290,8 +306,8 @@ def send_pending_digest(user_id: int) -> str:
     try:
         if not configured():
             return "none"
-        row = db.fetch_one("SELECT email, email_alerts, email_last_event FROM users WHERE id=?", (user_id,))
-        if not row or not row.get("email_alerts"):
+        row = db.fetch_one("SELECT email, email_alerts, email_confirmed_to, email_last_event FROM users WHERE id=?", (user_id,))
+        if not row or not _opted_in(row, user_id, str(row["email"])):
             return "none"
         events = db.fetch_all("SELECT id, message FROM alert_events WHERE user_id=? AND id>? ORDER BY id", (user_id, int(row.get("email_last_event") or 0)))
         if not events:

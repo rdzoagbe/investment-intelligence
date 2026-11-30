@@ -373,9 +373,12 @@ def my_alert_delete(rule_id: int, user: dict[str, object] = Depends(current_user
 def my_alerts_read(user: dict[str, object] = Depends(current_user)) -> dict[str, str]:
     monitoring.mark_read(int(user["id"]))
     return {"status": "ok"}
-def _email_call(fn, *args) -> None:
-    try: fn(*args)
-    except emailer.EmailError as exc: raise HTTPException(400, str(exc)) from exc
+def _email_call(fn, user: dict[str, object], *args) -> None:
+    try: fn(user, *args)
+    except emailer.EmailError as exc:
+        # Settings names and the like are shown to the owner of a private site only.
+        owner = str(user["id"]) in tiingo.owner_ids()
+        raise HTTPException(400, exc.detail if owner else str(exc)) from exc
 
 
 @app.get("/api/me/email-alerts")

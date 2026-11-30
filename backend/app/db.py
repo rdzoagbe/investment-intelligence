@@ -91,6 +91,7 @@ _ADDED_COLUMNS = (
     ("users", "email_code_expires", "{int}"),
     ("users", "email_code_attempts", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "email_last_event", "{int} NOT NULL DEFAULT 0"),
+    ("users", "email_confirmed_to", "TEXT"),
 )
 _INDEXES = (
     ("idx_holdings_user", "holdings"),
