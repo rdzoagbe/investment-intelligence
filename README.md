@@ -76,6 +76,11 @@ Without the variable the Pages site stays a static demo with bundled illustrativ
 the page's origin: the default `CORS_ORIGINS=*` does; to restrict it set `CORS_ORIGINS=https://<your-github-user>.github.io`.
 The Render address keeps working as before. A paid Render instance removes the sleep altogether.
 
+Security note: the browser keeps the sign-in token in `localStorage` of the page's origin. On GitHub Pages
+that origin (`<your-github-user>.github.io`) is shared by every Pages site under the same GitHub account,
+so only publish Pages sites there that you trust, or use a custom domain for this one. Signing out revokes
+the token on the server.
+
 ### Email alerts (optional)
 
 Alerts always appear in the app. With an SMTP service configured, users can also opt in to **one

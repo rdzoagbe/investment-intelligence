@@ -27,3 +27,11 @@ def test_broker_requires_human_approval_and_live_flag():
     order = gateway.preview("MSFT", "BUY", 1)
     result = gateway.execute(order, human_approved=False)
     assert result.status == "REJECTED_NO_HUMAN_APPROVAL"
+
+
+def test_cors_exposes_retry_after_and_filename_headers_to_a_separate_page_origin():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    r = TestClient(app).get("/api/health", headers={"Origin": "https://someone.github.io"})
+    exposed = r.headers.get("access-control-expose-headers", "")
+    assert "Retry-After" in exposed and "Content-Disposition" in exposed

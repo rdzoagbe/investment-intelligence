@@ -38,7 +38,7 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="Investment Intelligence API", version="1.2.0", lifespan=_lifespan)
 cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_credentials=True, allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_credentials=True, allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["*"], expose_headers=["Retry-After", "Content-Disposition"])
 log = logging.getLogger("investment_intelligence")
 MAX_BODY_BYTES = 256 * 1024  # largest legitimate body is a 5,000-point backtest (~100 KB)
 
